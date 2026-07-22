@@ -1,0 +1,261 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{siunitx}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{microtype}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  citecolor=blue,
+  urlcolor=blue
+}
+
+\title{Sim-to-Real Control of a Cart--Double Pendulum\\
+\large Hybrid Energy Pumping, Residual Policies, and Gaussian-Process Model Adaptation}
+\author{KeyBot / dolecKey\\Supply Keychain / OpenClaw workspace}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We present a practical pipeline for swinging up and balancing a cart--double pendulum with a policy that can transfer to hardware with unknown joint resistance.
+The controller is a hybrid energy-pump / LQR catch law plus a small residual multilayer perceptron (MLP).
+Dynamics learning uses a two-layer model: a parametric rigid-body plant (masses, lengths, viscous and Coulomb friction) identified from short excitation trials, and a sparse Gaussian process (GP) residual that absorbs unmodeled mismatch.
+Policies are trained in the residual-augmented simulator, deployed on the real system (or a synthetic hardware stand-in), and refined with newly logged transitions.
+This report documents the model, controller, identification procedure, GP residual, iterative sim-to-real loop, and experimental results to date.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%----------------------------------------------------------------------
+\section{Introduction}
+%----------------------------------------------------------------------
+Cart--double pendulums are a standard underactuated benchmark: a single cart force must swing two links from hanging to upright and regulate them there.
+Real hardware adds dry friction, cable stretch, actuator delay, and sensor noise that pure rigid-body simulators miss.
+
+Our goals are:
+\begin{enumerate}
+  \item Reliable swing-up and balance in simulation under a hard gate (balance within \SI{10}{\second}, hold $\ge$\SI{2}{\second}, survive nudges).
+  \item A path to hardware with \emph{unknown} joint resistance using minimal real trials.
+  \item A clear, reproducible codebase and report suitable for open-source release.
+\end{enumerate}
+
+Gaussian processes are attractive because real trials are expensive: a sparse multi-output GP can correct simulator mismatch from a few thousand transitions rather than millions of RL samples.
+
+%----------------------------------------------------------------------
+\section{Plant model}
+%----------------------------------------------------------------------
+\subsection{Coordinates and actuation}
+State
+\[
+\mathbf{s}=[x,\theta_1,\theta_2,\dot x,\dot\theta_1,\dot\theta_2]^\top,
+\]
+with angles measured from upright (zero at the balanced equilibrium).
+Control $u$ is horizontal cart acceleration/force command, saturated at $u_{\max}$.
+
+\subsection{Rigid-body dynamics}
+Using the hanging-angle convention for the mass matrix assembly (as in the browser demo), the equations take the manipulator form
+\[
+M(\mathbf{q})\ddot{\mathbf{q}} + C(\mathbf{q},\dot{\mathbf{q}})\dot{\mathbf{q}} + G(\mathbf{q}) + F(\dot{\mathbf{q}}) = B u,
+\]
+with $\mathbf{q}=[x,\theta_1^\downarrow,\theta_2^\downarrow]^\top$.
+
+\subsection{Friction model for real joints}
+Unknown resistance is modeled as viscous plus smooth Coulomb terms on cart and joints:
+\begin{align}
+F_x &= b_c \dot x + \mu_c \tanh(\dot x/\varepsilon),\\
+F_1 &= b_1 \dot\theta_1 + \mu_1 \tanh(\dot\theta_1/\varepsilon),\\
+F_2 &= b_2 \dot\theta_2 + \mu_2 \tanh(\dot\theta_2/\varepsilon).
+\end{align}
+The $\tanh$ approximation keeps identification and finite-difference linearization stable near stick--slip.
+
+Default inertial parameters match the interactive demo; a fixed experimental plant used in recent training is
+\[
+m_0=1.0,\; m_1=0.9,\; m_2=0.5,\; L_1=0.9,\; L_2=0.6
+\]
+(SI units). Friction coefficients are treated as the primary unknowns on hardware.
+
+Implementation: \texttt{cart\_pendulum/plant.py}.
+
+%----------------------------------------------------------------------
+\section{Controller}
+%----------------------------------------------------------------------
+\subsection{Hybrid base law}
+The base controller (\texttt{controllers.py}) has three regimes:
+\begin{enumerate}
+  \item \textbf{Energy pump / dump} far from upright: cart force aligned with a phase signal
+  $\phi=\dot\theta_1\cos\theta_1 + 0.3\dot\theta_2\cos\theta_2$ until mechanical energy exceeds the upright energy plus a margin $E_{\mathrm{margin}}$.
+  \item \textbf{Soft catch} when both links are sufficiently upright with moderate rates.
+  \item \textbf{LQR balance} near the upright equilibrium with gain $K$ from a continuous algebraic Riccati equation on the linearized plant.
+\end{enumerate}
+
+\subsection{Residual MLP}
+A small MLP maps scaled state features to a residual force:
+\[
+u = \mathrm{clip}\big(u_{\mathrm{hybrid}} + \alpha\, u_{\max}\tanh(\mathrm{MLP}(\mathbf{z})),\;\pm u_{\max}\big).
+\]
+Network size default: $[6,48,48,24,1]$. The residual scale $\alpha$ is kept modest ($0.15$--$0.4$) so the hybrid structure remains dominant and transfer is less brittle.
+
+%----------------------------------------------------------------------
+\section{Learning dynamics with limited data}
+%----------------------------------------------------------------------
+\subsection{Parametric identification}
+Given logged transitions $(\mathbf{s}_t,u_t,\mathbf{s}_{t+1})$, we fit selected plant parameters by minimizing weighted one-step prediction error under the RK4 plant step.
+Typically we freeze drawing-based inertias and identify
+\[
+\{b_c,b_1,b_2,\mu_c,\mu_1,\mu_2\}.
+\]
+Excitation uses multi-sine cart commands plus occasional bangs from hang and near-upright starts (\texttt{plant\_id.py}).
+
+\subsection{Residual Gaussian process}
+After a parametric plant $f_\theta$ is fit, residual transitions
+\[
+\mathbf{r}_t = \Delta\mathbf{s}^{\mathrm{real}}_t - \Delta\mathbf{s}^{\mathrm{plant}}_t
+\]
+are modeled with independent sparse RBF GPs per state dimension (\texttt{gp\_model.py}, \texttt{residual\_dynamics.py}):
+\[
+\mathbf{s}_{t+1} \approx f_\theta(\mathbf{s}_t,u_t) + \mathbf{g}_{\mathrm{GP}}(\mathbf{s}_t,u_t).
+\]
+This concentrates data-efficient nonparametric capacity on friction residuals, delay, and other mismatch rather than relearning rigid-body physics from scratch.
+
+\subsection{Why GPs for hardware}
+Real swing-up trials are slow and wear hardware.
+Subset-of-data GPs give uncertainty estimates and work with $O(10^2)$--$O(10^3)$ points, matching the intended loop: short identification episodes $\rightarrow$ policy update $\rightarrow$ few on-policy trials $\rightarrow$ repeat.
+
+%----------------------------------------------------------------------
+\section{Sim-to-real loop}
+%----------------------------------------------------------------------
+The iterative loop (\texttt{sim2real\_loop.py}) is:
+\begin{enumerate}
+  \item Collect short open-loop excitation on hardware (or synthetic hardware).
+  \item Identify friction parameters (and optionally small inertial corrections).
+  \item Fit residual GP on plant mismatch.
+  \item Train / refine hybrid + residual MLP on the residual-augmented simulator.
+  \item Deploy policy; log on-policy transitions; evaluate hard gate on hardware.
+  \item Append data and repeat.
+\end{enumerate}
+This matches the intended physical workflow: \emph{sim policy $\rightarrow$ real trial $\rightarrow$ model update $\rightarrow$ new policy}.
+
+\begin{figure}[h]
+\centering
+\fbox{\parbox{0.92\linewidth}{\centering\vspace{1.2em}
+\textbf{Sim-to-real cycle}\\[0.6em]
+Plant ID $\rightarrow$ Residual GP $\rightarrow$ Policy train $\rightarrow$ Hardware trial $\rightarrow$ Log data
+\vspace{1.2em}}}
+\caption{High-level adaptation loop for unknown joint resistance.}
+\end{figure}
+
+%----------------------------------------------------------------------
+\section{Evaluation protocol}
+%----------------------------------------------------------------------
+Hard gate (same for sim and hardware reports):
+\begin{itemize}
+  \item Start near hanging.
+  \item Reach upright and hold $\ge$\SI{2}{\second} within \SI{10}{\second}.
+  \item Apply velocity nudges; require recovery without falling.
+  \item Target: $\ge 80\%$ swing success and $\ge 80\%$ nudge survival over $\ge 12$ trials.
+\end{itemize}
+
+%----------------------------------------------------------------------
+\section{Results to date}
+%----------------------------------------------------------------------
+\subsection{Simulation training (fixed plant)}
+With fixed plant $(m_1,L_1,m_2,L_2)=(0.9,0.9,0.5,0.6)$ and catch-focused evolutionary training:
+\begin{itemize}
+  \item Best hard gate so far: \textbf{5/16 (31.2\%)} swing-up holds.
+  \item When balanced, nudge survival $\approx 71\%$.
+  \item Mean time-to-balance on successes $\approx\SI{5.5}{\second}$.
+  \item Policies often reach high peak uprightness ($\cos$ mean $\approx 0.95$) but fail to catch/hold reliably.
+\end{itemize}
+Domain-randomized robust training earlier was weaker on the strict gate ($\sim 0$--$8\%$ across friction/mass variants), supporting the decision to lock inertias first, then adapt friction on hardware.
+
+\subsection{Plant identification (synthetic hardware)}
+A synthetic hardware plant with elevated viscous/Coulomb friction was recovered from 8 multi-sine episodes ($\approx$\SI{2}{\second} each) using \texttt{plant\_id.py --demo}.
+One-step weighted MSE improved from $\mathrm{MSE}_{\mathrm{prior}}\approx 1.23\times 10^{-3}$ to $\mathrm{MSE}_{\mathrm{fit}}\approx 4.7\times 10^{-5}$ ($\sim 26\times$), approaching the oracle true-plant floor $\sim 1.4\times 10^{-6}$.
+Viscous coefficients are recovered in the right ballpark; Coulomb terms remain partially confounded with viscous damping under smooth excitation (cart $\mu$ under-estimated in the short demo), which is exactly why the residual GP layer is retained.
+
+\subsection{Residual GP correction}
+On the same synthetic-hardware transitions, after parametric fit:
+\begin{itemize}
+  \item Plant-only one-step MAE (mean over dims): $\approx 1.25\times 10^{-4}$.
+  \item Plant + residual GP MAE: $\approx 7.70\times 10^{-5}$ ($\sim 38\%$ relative improvement).
+\end{itemize}
+Full outer-loop gate history is logged in \texttt{out/sim2real\_meta.json} when \texttt{sim2real\_loop.py} is run.
+
+%----------------------------------------------------------------------
+\section{Practical hardware checklist}
+%----------------------------------------------------------------------
+\begin{enumerate}
+  \item Measure link lengths and masses from CAD/scale; freeze them initially.
+  \item Calibrate cart force/acceleration units and $u_{\max}$.
+  \item Log synchronized state at $\ge 60\,\mathrm{Hz}$ with known control timestamps.
+  \item Run 5--15 short excitation episodes (2--3\,s) before any aggressive swing-up.
+  \item Fit friction; inspect one-step residuals; only then enable residual GP.
+  \item Train policy in residual sim; deploy with conservative $\alpha$ and catch thresholds.
+  \item After each batch of real swing attempts, refit plant+GP and fine-tune policy.
+  \item Track hard-gate metrics on hardware only---simulator scores are not success.
+\end{enumerate}
+
+%----------------------------------------------------------------------
+\section{Code map}
+%----------------------------------------------------------------------
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Path & Role \\
+\midrule
+\texttt{plant.py} & Dynamics, friction, linearization \\
+\texttt{controllers.py} & Hybrid + MLP + LQR \\
+\texttt{gp\_model.py} & Sparse multi-output RBF GP \\
+\texttt{plant\_id.py} & Parameter identification \\
+\texttt{residual\_dynamics.py} & Plant + residual GP stepper \\
+\texttt{sim2real\_loop.py} & Iterative adaptation loop \\
+\texttt{train\_gp\_dyna.py} / \texttt{train\_catch\_fixed.py} & Policy trainers \\
+\texttt{export\_to\_html.py} & Demo policy injection \\
+\texttt{docs/report.tex} & This document \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%----------------------------------------------------------------------
+\section{Limitations and next steps}
+%----------------------------------------------------------------------
+\begin{itemize}
+  \item Swing-up catch reliability in pure sim is still below the 80\% gate; hybrid pump/catch structure and residual training need further work before hardware risk is justified for full swing-ups.
+  \item Residual GP currently uses random subset sparsification; inducing-point or sparse variational GPs would scale better.
+  \item Actuator delay and stiction discontinuities are only partly captured by smooth Coulomb terms.
+  \item Next: improve hang$\rightarrow$catch curriculum on the identified plant; add delay parameters; freeze a hardware logging schema; compile this report with measured tables.
+\end{itemize}
+
+%----------------------------------------------------------------------
+\section{Conclusion}
+%----------------------------------------------------------------------
+We outlined a complete path from browser-demo dynamics to a hardware-ready loop:
+identify unknown resistance, correct residual mismatch with a GP, train a hybrid residual policy in the adapted simulator, and iterate with minimal real data.
+Current simulation policies partially solve swing-up on a fixed plant but are not yet gate-passing; the identification and residual-GP stack is in place for the real pendulum once swing-up is reliable or when hardware is used first for low-energy identification only.
+
+\appendix
+\section{Reproducing key experiments}
+\begin{lstlisting}[language=bash,basicstyle=\ttfamily\small]
+cd cart_pendulum
+
+# Recover synthetic friction
+python3 plant_id.py --demo --episodes 8 --seconds 2.0
+
+# Quick sim-to-real outer loop (synthetic hardware)
+python3 sim2real_loop.py --quick --rounds 2
+
+# Catch-focused fixed-plant trainer (longer)
+python3 train_catch_fixed.py --rounds 20 --seed 21
+\end{lstlisting}
+
+\end{document}

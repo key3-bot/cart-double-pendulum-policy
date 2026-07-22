@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.npz
+*.npy
+out/
+checkpoints/
+data/
+*.log
+.env
+.env.*
+secrets/
+_*.py

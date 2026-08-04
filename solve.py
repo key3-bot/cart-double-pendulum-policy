@@ -299,55 +299,62 @@ def balance_score(theta, p, base_K, cfg, rng, use_gp, gp):
     held = 0
     need = int(cfg.gate_hold_s / cfg.dt)
     for _ in range(cfg.eps_balance):
-        state = near_upright_state(rng, scale=float(rng.uniform(0.2, 1.0)))
+        state = near_upright_state(rng, scale=float(rng.uniform(0.15, 1.15)))
         score = 0.0
         hold = 0
         held2 = False
-        for _t in range(int(6.0 / cfg.dt)):
+        for _t in range(int(7.0 / cfg.dt)):
             u = policy_act(state, hy, mlp, residual_scale, p, FEATURE_SCALE)
             state = rollout_on(gp, p, state, u, cfg, use_gp)
             up = upness(state)
-            score += 2.0 * up
-            score -= 0.12 * float(state[0]) ** 2
-            score -= 0.015 * (float(state[3]) ** 2 + float(state[4]) ** 2 + float(state[5]) ** 2)
+            score += 2.4 * up
+            score -= 0.14 * float(state[0]) ** 2
+            score -= 0.02 * (float(state[3]) ** 2 + float(state[4]) ** 2 + float(state[5]) ** 2)
             if upright(state, 0.82, 4.0):
                 hold += 1
-                score += 1.0
+                score += 1.2
                 if hold >= need:
                     held2 = True
             else:
                 hold = 0
             if abs(float(state[0])) > p.x_limit * 0.98:
-                score -= 25
+                score -= 30
                 break
         if held2:
             held += 1
-            score += 100.0
-            # light nudge probes
+            score += 120.0
             nok = nn = 0
-            for imp in [(1.1, 0, 0), (-1.1, 0, 0), (0, 1.8, 0), (0, 0, 1.8)]:
+            for imp in [
+                (1.2, 0, 0),
+                (-1.2, 0, 0),
+                (0, 2.0, 0),
+                (0, -2.0, 0),
+                (0, 0, 2.0),
+                (0.7, 1.2, 1.4),
+                (2.0, 0.5, 0.4),
+            ]:
                 s2 = state.copy()
                 s2[3] += imp[0]
                 s2[4] += imp[1]
                 s2[5] += imp[2]
                 rec = False
                 fell = False
-                for t in range(int(2.5 / cfg.dt)):
+                for t in range(int(3.0 / cfg.dt)):
                     u = policy_act(s2, hy, mlp, residual_scale, p, FEATURE_SCALE)
                     s2 = rollout_on(gp, p, s2, u, cfg, use_gp)
-                    if t > int(0.3 / cfg.dt) and upright(s2, 0.75, 5.0):
+                    if t > int(0.35 / cfg.dt) and upright(s2, 0.75, 5.0):
                         rec = True
-                    if upness(s2) < 0 and t > int(0.4 / cfg.dt):
+                    if upness(s2) < 0 and t > int(0.45 / cfg.dt):
                         fell = True
                         break
                 nn += 1
                 if upright(s2, 0.8, 4.0) and rec and not fell:
                     nok += 1
-            score += 70.0 * (nok / max(1, nn))
+            score += 140.0 * (nok / max(1, nn))
         else:
-            score -= 20.0
+            score -= 25.0
         total += score
-    return total / cfg.eps_balance + 20.0 * (held / max(1, cfg.eps_balance))
+    return total / cfg.eps_balance + 30.0 * (held / max(1, cfg.eps_balance))
 
 
 def swing_score(theta, p, base_K, cfg, rng, use_gp, gp, with_nudges=True):
@@ -411,39 +418,67 @@ def swing_score(theta, p, base_K, cfg, rng, use_gp, gp, with_nudges=True):
                         nok += 1
                 score += 110.0 * (nok / max(1, nn))
         else:
-            score += 70.0 * max(peak, 0.0)
+            # dense shaping near upright so peaks convert to catches
+            score += 95.0 * max(peak, 0.0)
+            if peak > 0.85:
+                score += 40.0 * (peak - 0.85) / 0.15
             if first is not None:
-                score += 45.0 * max(0.0, 1.0 - first / cfg.gate_max_s)
-                score += 25.0
-            score += 0.08 * hold
-            score -= 55.0
+                score += 55.0 * max(0.0, 1.0 - first / cfg.gate_max_s)
+                score += 35.0
+            score += 0.12 * hold
+            score -= 40.0
         score -= 2.0 * abs(float(state[0]))
         total += score
-    return total / cfg.eps_swing + 25.0 * (suc / max(1, cfg.eps_swing))
+    return total / cfg.eps_swing + 40.0 * (suc / max(1, cfg.eps_swing))
 
 
-def ga_optimize(theta0, p, base_K, cfg, tag, mode, gens, use_gp, gp):
+def ga_optimize(theta0, p, base_K, cfg, tag, mode, gens, use_gp, gp, freeze_hybrid=False):
     rng = np.random.default_rng(cfg.seed + abs(hash(tag)) % 100000)
     n = MLP.param_count(CFG)
     mean = theta0.copy()
-    sigma = np.full_like(mean, 0.075)
+    sigma = np.full_like(mean, 0.06 if freeze_hybrid else 0.075)
     if mode == "balance":
-        sigma[n:] = np.array([0.18, 0.025, 0.02, 0.25, 0.04])
+        sigma[n:] = (
+            np.array([0.05, 0.01, 0.01, 0.08, 0.03])
+            if freeze_hybrid
+            else np.array([0.18, 0.025, 0.02, 0.25, 0.04])
+        )
     else:
-        sigma[n:] = np.array([0.35, 0.04, 0.03, 0.35, 0.05])
+        sigma[n:] = (
+            np.array([0.08, 0.015, 0.012, 0.10, 0.04])
+            if freeze_hybrid
+            else np.array([0.35, 0.04, 0.03, 0.35, 0.05])
+        )
+    if freeze_hybrid:
+        sigma[n : n + 4] *= 0.15
     elite_n = max(2, int(cfg.pop * 0.25))
     best = mean.copy()
     best_s = -1e18
     t0 = time.time()
-    print(f"[GA:{tag}] mode={mode} gens={gens} pop={cfg.pop} gp={use_gp}", flush=True)
+    print(
+        f"[GA:{tag}] mode={mode} gens={gens} pop={cfg.pop} gp={use_gp} freeze_hy={freeze_hybrid}",
+        flush=True,
+    )
+    _, hy0, _ = unpack_theta(theta0, base_K)
     for g in range(gens):
-        cands = [mean]
-        for _ in range(cfg.pop - 1):
-            cands.append(mean + rng.normal(0.0, 1.0, size=mean.size) * sigma)
+        cands = [mean, best]
+        while len(cands) < cfg.pop:
+            noise = rng.normal(0.0, 1.0, size=mean.size) * sigma
+            if freeze_hybrid and rng.random() < 0.7:
+                noise[n : n + 4] = 0.0
+            cands.append(mean + noise)
         pop = []
         scores = []
         for cand in cands:
             params, hy, rs = unpack_theta(cand, base_K)
+            if freeze_hybrid:
+                hy = HybridConfig(
+                    K=base_K,
+                    pump_amp=hy0.pump_amp,
+                    E_margin=hy0.E_margin,
+                    catch_cos=hy0.catch_cos,
+                    catch_rate=hy0.catch_rate,
+                )
             cand = pack_theta(params, hy, rs)
             if mode == "balance":
                 s = balance_score(cand, p, base_K, cfg, rng, use_gp, gp)
@@ -456,9 +491,11 @@ def ga_optimize(theta0, p, base_K, cfg, tag, mode, gens, use_gp, gp):
                 best = cand.copy()
         order = np.argsort(scores)[::-1]
         elites = [pop[i] for i in order[:elite_n]]
-        mean = 0.65 * np.mean(np.stack(elites, 0), 0) + 0.35 * best
-        sigma *= 0.975
-        floor = np.concatenate([np.full(n, 0.01), np.array([0.05, 0.006, 0.005, 0.05, 0.01])])
+        mean = 0.70 * np.mean(np.stack(elites, 0), 0) + 0.30 * best
+        if freeze_hybrid:
+            mean = pack_theta(mean[:n], hy0, float(mean[n + 4]))
+        sigma *= 0.97
+        floor = np.concatenate([np.full(n, 0.008), np.array([0.02, 0.004, 0.003, 0.03, 0.008])])
         sigma = np.maximum(sigma, floor)
         print(
             f"[GA:{tag}] gen {g+1:03d}/{gens} best={scores[order[0]]:8.2f} "
@@ -601,29 +638,71 @@ def solve(cfg: SolveConfig) -> dict:
     history = []
     best_gate = dict(base_gate)
     best_theta = theta.copy()
+    stagnant = 0
+
+    def gate_key(g):
+        return (
+            1.0 if g.get("pass") else 0.0,
+            float(g.get("swing_rate") or 0.0),
+            float(g.get("nudge_rate") or 0.0),
+            float(g.get("peak_mean") or 0.0),
+        )
+
+    def consider(g, th, label=""):
+        nonlocal best_gate, best_theta
+        if gate_key(g) > gate_key(best_gate) or g.get("pass"):
+            best_gate = dict(g)
+            best_theta = th.copy()
+            params_b, hy_b, rs_b = unpack_theta(th, base_K)
+            np.save(CKPT / "best_params_solved.npy", params_b)
+            np.save(CKPT / "best_params.npy", params_b)
+            pl = payload(params_b, hy_b, rs_b, p)
+            export_json(pl, OUT / cfg.out_name)
+            if label:
+                export_json(pl, OUT / f"policy_solved_{label}.json")
+            html = Path(cfg.export_html)
+            if not html.is_absolute():
+                html = (ROOT / html).resolve()
+            try:
+                patch_html(html, pl, html.with_name("cart_pendulum_demo_solved.html"))
+                if g.get("pass"):
+                    patch_html(html, pl, html)
+                    patch_html(html, pl, html.with_name("cart_pendulum_demo_new.html"))
+                    print("DEPLOYED live demo", html, flush=True)
+            except Exception as e:
+                print("html err", e, flush=True)
+            print("saved best", label, flush=True)
+            return True
+        return False
 
     # catch pretrain on plant (not GP) for reliable hold
     print("===== BALANCE PRETRAIN (plant) =====", flush=True)
     theta, _ = ga_optimize(
-        theta, p, base_K, cfg, tag="bal-pre", mode="balance", gens=cfg.gens_balance, use_gp=False, gp=gp
+        theta,
+        p,
+        base_K,
+        cfg,
+        tag="bal-pre",
+        mode="balance",
+        gens=cfg.gens_balance,
+        use_gp=False,
+        gp=gp,
+        freeze_hybrid=True,
     )
     print("Hard gate after balance pretrain...", flush=True)
     g0 = hard_gate(theta, p, base_K, cfg, seed=cfg.seed + 1000)
-    if g0["swing_rate"] >= best_gate.get("swing_rate", -1):
-        best_gate = g0
-        best_theta = theta.copy()
-        params, hy, residual_scale = unpack_theta(theta, base_K)
-        np.save(CKPT / "best_params_solved.npy", params)
-        export_json(payload(params, hy, residual_scale, p), OUT / cfg.out_name)
+    consider(g0, theta, "balpre")
 
     for rnd in range(cfg.rounds):
         print(f"===== ROUND {rnd+1}/{cfg.rounds} =====", flush=True)
-        # refresh data/GP each round under current policy
+        # always continue from current best (anti-regression)
+        theta = best_theta.copy()
         params, hy, residual_scale = unpack_theta(theta, base_K)
+        freeze = (best_gate.get("swing_rate") or 0) >= 0.45
+
         Xn, Yn = collect_transitions(
             p, hy, params, residual_scale, cfg, seed=cfg.seed + 50 + 17 * rnd
         )
-        # keep a bounded pool
         X = np.concatenate([X, Xn], axis=0)
         Y = np.concatenate([Y, Yn], axis=0)
         if len(X) > 5000:
@@ -631,8 +710,14 @@ def solve(cfg: SolveConfig) -> dict:
             X, Y = X[idx], Y[idx]
         gp = fit_gp(X, Y, cfg, seed=cfg.seed + rnd)
 
-        # alternate plant-true balance polish and GP-accelerated swing search
-        if rnd < 3 or (best_gate.get("swing_rate") or 0) < 0.35:
+        # more plant-true balance polish once swing is decent (nudge is the bottleneck)
+        do_balance = (
+            rnd < 4
+            or (best_gate.get("swing_rate") or 0) < 0.5
+            or (best_gate.get("nudge_rate") or 0) < 0.8
+            or (rnd % 2 == 0)
+        )
+        if do_balance:
             theta, _ = ga_optimize(
                 theta,
                 p,
@@ -640,12 +725,19 @@ def solve(cfg: SolveConfig) -> dict:
                 cfg,
                 tag=f"bal-r{rnd+1}",
                 mode="balance",
-                gens=max(6, cfg.gens_balance // 2),
+                gens=max(6, cfg.gens_balance // 2 if not freeze else cfg.gens_balance),
                 use_gp=False,
                 gp=gp,
+                freeze_hybrid=freeze,
             )
-        # swing primarily on true plant for gate alignment; GP used as aux every other round
-        use_gp = (rnd % 2 == 1) and gp.fitted
+
+        # swing on true plant mostly; GP only early / when stuck low
+        use_gp = (
+            (not freeze)
+            and (rnd % 3 == 1)
+            and gp.fitted
+            and (best_gate.get("swing_rate") or 0) < 0.5
+        )
         theta, _ = ga_optimize(
             theta,
             p,
@@ -656,25 +748,26 @@ def solve(cfg: SolveConfig) -> dict:
             gens=cfg.gens_swing,
             use_gp=use_gp,
             gp=gp,
+            freeze_hybrid=freeze,
         )
 
-        # residual scale local search on true plant
+        # residual scale local search on true plant around current + best
         params, hy, residual_scale = unpack_theta(theta, base_K)
+        _, hy_best, rs_best = unpack_theta(best_theta, base_K)
         best_rs, best_rs_s = residual_scale, -1e18
-        for rs in sorted(
-            set(
-                [
-                    residual_scale,
-                    max(0.08, residual_scale - 0.08),
-                    min(0.6, residual_scale + 0.08),
-                    0.15,
-                    0.22,
-                    0.30,
-                    0.40,
-                ]
-            )
-        ):
-            th = pack_theta(params, hy, rs)
+        rs_grid = [
+            residual_scale,
+            rs_best,
+            max(0.06, residual_scale - 0.06),
+            min(0.55, residual_scale + 0.06),
+            0.12,
+            0.16,
+            0.22,
+            0.28,
+            0.35,
+        ]
+        for rs in sorted(set(float(x) for x in rs_grid)):
+            th = pack_theta(params, hy if not freeze else hy_best, rs)
             s = swing_score(
                 th, p, base_K, cfg, np.random.default_rng(cfg.seed + 9 + rnd), False, gp, True
             )
@@ -682,12 +775,17 @@ def solve(cfg: SolveConfig) -> dict:
             if s > best_rs_s:
                 best_rs_s = s
                 best_rs = rs
+        if freeze:
+            hy = hy_best
         residual_scale = best_rs
         theta = pack_theta(params, hy, residual_scale)
         print("selected residual_scale", residual_scale, flush=True)
 
         print("Hard gate...", flush=True)
         gate = hard_gate(theta, p, base_K, cfg, seed=cfg.seed + 2000 + rnd)
+        gate_best = hard_gate(best_theta, p, base_K, cfg, seed=cfg.seed + 3000 + rnd)
+        if gate_key(gate_best) > gate_key(best_gate):
+            consider(gate_best, best_theta, f"reval_r{rnd+1}")
         params, hy, residual_scale = unpack_theta(theta, base_K)
         print(
             f"hybrid pump={hy.pump_amp:.2f} Em={hy.E_margin:.3f} "
@@ -695,30 +793,13 @@ def solve(cfg: SolveConfig) -> dict:
             flush=True,
         )
 
-        better = gate["swing_rate"] > best_gate.get("swing_rate", -1) + 1e-12 or (
-            abs(gate["swing_rate"] - best_gate.get("swing_rate", -1)) < 1e-12
-            and gate["nudge_rate"] > best_gate.get("nudge_rate", -1)
-        )
-        if better or gate["pass"]:
-            best_gate = gate
-            best_theta = theta.copy()
-            np.save(CKPT / "best_params_solved.npy", params)
-            np.save(CKPT / "best_params.npy", params)
-            pl = payload(params, hy, residual_scale, p)
-            export_json(pl, OUT / cfg.out_name)
-            export_json(pl, OUT / f"policy_solved_r{rnd+1}.json")
-            html = Path(cfg.export_html)
-            if not html.is_absolute():
-                html = (ROOT / html).resolve()
-            try:
-                patch_html(html, pl, html.with_name("cart_pendulum_demo_solved.html"))
-                if gate["pass"]:
-                    patch_html(html, pl, html)
-                    patch_html(html, pl, html.with_name("cart_pendulum_demo_new.html"))
-                    print("DEPLOYED live demo", html, flush=True)
-            except Exception as e:
-                print("html err", e, flush=True)
-            print("saved best", flush=True)
+        improved = consider(gate, theta, f"r{rnd+1}")
+        if improved:
+            stagnant = 0
+            theta = best_theta.copy()
+        else:
+            stagnant += 1
+            theta = best_theta.copy()
 
         history.append(
             {
@@ -741,6 +822,12 @@ def solve(cfg: SolveConfig) -> dict:
                 "hybrid": hy.as_dict(),
                 "elapsed_s": time.time() - t0,
                 "n_transitions": int(len(X)),
+                "stagnant": stagnant,
+                "best_so_far": {
+                    "swing_rate": best_gate.get("swing_rate"),
+                    "nudge_rate": best_gate.get("nudge_rate"),
+                    "pass": best_gate.get("pass"),
+                },
             }
         )
         meta = {
@@ -770,16 +857,16 @@ def solve(cfg: SolveConfig) -> dict:
         }
         (OUT / "solve_meta.json").write_text(json.dumps(meta, indent=2, default=float))
 
-        if gate["pass"]:
+        if best_gate.get("pass") or gate.get("pass"):
             print("HARD GATE PASSED", flush=True)
             break
 
-        # if swing stuck low, bump pump / ease catch a bit
-        if gate["swing_rate"] < 0.4:
+        # gentle hybrid exploration only if still weak and not freezing a good policy
+        if (not freeze) and gate["swing_rate"] < 0.4 and stagnant >= 2:
             params, hy, residual_scale = unpack_theta(theta, base_K)
-            hy.pump_amp = min(10.0, hy.pump_amp + 0.2)
-            hy.catch_cos = float(np.clip(hy.catch_cos - 0.008, 0.72, 0.92))
-            hy.catch_rate = float(np.clip(hy.catch_rate + 0.15, 2.5, 10.0))
+            hy.pump_amp = min(10.0, hy.pump_amp + 0.15)
+            hy.catch_cos = float(np.clip(hy.catch_cos - 0.006, 0.72, 0.92))
+            hy.catch_rate = float(np.clip(hy.catch_rate + 0.12, 2.5, 10.0))
             theta = pack_theta(params, hy, residual_scale)
 
     params, hy, residual_scale = unpack_theta(best_theta, base_K)

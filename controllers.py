@@ -120,6 +120,13 @@ class MLP:
 
 
 def hybrid_act(state: np.ndarray, hy: HybridConfig, p: Plant = DEFAULT_PLANT) -> float:
+    """Energy pump + LQR catch with tip-link disturbance recovery.
+
+    Important plant fact: at upright, cart force has ~zero direct authority on
+    tip angular acceleration (w2dd). Pure LQR saturates on tip impulses and
+    still falls. When near upright with large |w2|, use shoulder-first damping
+    + mild energy pumping instead of saturating K_w2.
+    """
     th1 = float(wrap(state[1]))
     th2 = float(wrap(state[2]))
     w1 = float(state[4])
@@ -133,11 +140,29 @@ def hybrid_act(state: np.ndarray, hy: HybridConfig, p: Plant = DEFAULT_PLANT) ->
     E_up = mechanical_energy(p, np.zeros(6))
     E_des = E_up + hy.E_margin
     st = np.array([x, th1, th2, v, w1, w2], dtype=np.float64)
-    phase = w1 * math.cos(th1) + 0.3 * w2 * math.cos(th2)
+    phase = w1 * math.cos(th1) + 0.35 * w2 * math.cos(th2)
     K = hy.K_row
 
     def balance_u() -> float:
         u = float(-K @ st)
+        # light tip damping that does not fully trust K_w2 saturation
+        if abs(w2) > 0.45:
+            u += float(clip(-1.8 * w2 - 5.0 * th2, -7.0, 7.0))
+        return float(clip(u, -p.u_max, p.u_max))
+
+    # Tip disturbance mode: large tip rate near upright.
+    if up > 0.30 and abs(w2) > 1.05:
+        b = balance_u()
+        # Shoulder-first action builds coupling so tip can be influenced.
+        u_tip = -7.0 * w1 - 16.0 * th1 - 6.0 * th2 - 1.6 * w2
+        u_tip += float(clip(-3.0 * x - 2.2 * v, -7.0, 7.0))
+        if up < 0.72 or abs(w2) > 2.2:
+            pump = hy.pump_amp * np.sign(phase + 1e-12)
+            if E > E_des:
+                pump = -0.7 * pump
+            u_tip = 0.55 * u_tip + 0.45 * pump
+        w = float(clip((abs(w2) - 1.05) / 1.2, 0.0, 1.0))
+        u = (1.0 - w) * b + w * u_tip
         return float(clip(u, -p.u_max, p.u_max))
 
     if (
@@ -157,6 +182,8 @@ def hybrid_act(state: np.ndarray, hy: HybridConfig, p: Plant = DEFAULT_PLANT) ->
         w = float(clip((up - 0.55) / 0.35, 0.0, 1.0))
         u = (1 - w) * damp + w * b
         u += float(clip(-2.0 * x - 1.5 * v, -3.0, 3.0))
+        if abs(w2) > 0.7:
+            u += float(clip(-2.8 * w2 - 8.0 * th2, -10.0, 10.0))
         return float(clip(u, -p.u_max, p.u_max))
 
     if E < E_des:
